@@ -1,193 +1,232 @@
 const fs = require('fs');
 const readline = require('readline');
-const db = require('../config/db');
+const path = require('path');
+const { pool } = require('../config/db');
+
+const DEFAULT_BATCH_SIZE = parseInt(process.env.BATCH_SIZE || '1000', 10);
 
 /**
- * Sets a nested property on an object using a dot-notation path.
- * Example: setNestedProperty(obj, 'a.b.c', 10) -> obj = { a: { b: { c: 10 } } }
- * @param {object} obj - The object to modify.
- * @param {string} path - The dot-notation path (e.g., "name.firstName").
- * @param {*} value - The value to set.
+ * Parse a CSV line into array of fields.
+ * Handles quoted fields (") which may contain commas or escaped quotes.
  */
-function setNestedProperty(obj, path, value) {
-  const keys = path.split('.');
-  let current = obj;
-
-  for (let i = 0; i < keys.length - 1; i++) {
-    const key = keys[i];
-    if (!current[key] || typeof current[key] !== 'object') {
-      current[key] = {};
+function parseCsvLine(line) {
+  const fields = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (char === '"') {
+      // If double quote and next char is also quote -> escaped quote
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
     }
-    current = current[key];
+    if (char === ',' && !inQuotes) {
+      fields.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
   }
-
-  const finalKey = keys[keys.length - 1];
-  const numericValue = Number(value);
-  // Store numbers for fields like 'age', otherwise store text
-  current[finalKey] = isNaN(numericValue) ? value : numericValue;
+  fields.push(current);
+  return fields.map(f => f.trim());
 }
 
 /**
- * Transforms a parsed JSON row into the format required by the 'users' table.
- * @param {object} jsonRow - The parsed JSON object from a CSV row.
- * @returns {object} - An object with keys { name, age, address, additionalInfo }.
+ * Set a deep path (a.b.c) into object creating intermediate objects as needed.
  */
-function transformRowForDB(jsonRow) {
-  const name = `${jsonRow.name?.firstName || ''} ${jsonRow.name?.lastName || ''}`.trim();
-  const age = jsonRow.age || 0;
-  const address = jsonRow.address || {};
-
-  const additionalInfo = { ...jsonRow };
-  delete additionalInfo.name;
-  delete additionalInfo.age;
-  delete additionalInfo.address;
-
-  return { name, age, address, additionalInfo };
-}
-
-async function generateAgeReport() {
-  console.log('\nGenerating age distribution report...');
-
-  const reportQuery = `
-    WITH age_data AS (
-      SELECT
-        CASE
-          WHEN age < 20 THEN '< 20'
-          WHEN age >= 20 AND age <= 40 THEN '20 to 40'
-          WHEN age > 40 AND age <= 60 THEN '40 to 60'
-          WHEN age > 60 THEN '> 60'
-          ELSE 'N/A'
-        END AS "Age-Group"
-      FROM users
-    )
-    SELECT
-      "Age-Group",
-      (COUNT(*) * 100.0 / (SELECT COUNT(*) FROM users)) AS "% Distribution"
-    FROM age_data
-    GROUP BY "Age-Group"
-    ORDER BY MIN(CASE "Age-Group"
-      WHEN '< 20' THEN 1
-      WHEN '20 to 40' THEN 2
-      WHEN '40 to 60' THEN 3
-      WHEN '> 60' THEN 4
-      ELSE 5
-    END);
-  `;
-
-  try {
-    const { rows } = await db.query(reportQuery);
-
-    const report = rows.map(row => ({
-      'Age-Group': row['Age-Group'],
-      '% Distribution': parseFloat(row['% Distribution']).toFixed(2),
-    }));
-
-    console.log('\n--- Age Distribution Report ---');
-    console.table(report);
-    console.log('-------------------------------\n');
-
-  } catch (error) {
-    console.error('Error generating age report:', error);
+function setDeep(target, dottedPath, value) {
+  const parts = dottedPath.split('.');
+  let cursor = target;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i === parts.length - 1) {
+      cursor[part] = value;
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(cursor, part) || typeof cursor[part] !== 'object') {
+        cursor[part] = {};
+      }
+      cursor = cursor[part];
+    }
   }
 }
 
+/**
+ * Convert a flat record (headerKeys -> values) into mapped DB fields:
+ * - name: concat name.firstName + ' ' + name.lastName
+ * - age: integer
+ * - address: any address.* props as nested object (JSON)
+ * - additional_info: everything else (nested)
+ */
+function mapRecordToDbRow(flatRecord) {
+  const addressObject = {};
+  const additionalInfo = {};
 
-async function processCSVAndUpload() {
-  const filePath = process.env.CSV_FILE_PATH;
-  if (!filePath) {
-    throw new Error('CSV_FILE_PATH environment variable is not set.');
+  // mandatory fields
+  const firstName = flatRecord['name.firstName'] || '';
+  const lastName = flatRecord['name.lastName'] || '';
+  const ageRaw = flatRecord['age'] || '';
+  const age = ageRaw === '' ? null : parseInt(ageRaw, 10);
+
+  // build address and additional_info by inspecting other keys
+  for (const key of Object.keys(flatRecord)) {
+    if (key === 'name.firstName' || key === 'name.lastName' || key === 'age') continue;
+    const value = flatRecord[key];
+
+    if (key.startsWith('address.')) {
+      const subPath = key.substring('address.'.length);
+      setDeep(addressObject, subPath, value === '' ? null : value);
+    } else {
+      // everything else goes into additional_info nested as necessary
+      setDeep(additionalInfo, key, value === '' ? null : value);
+    }
   }
 
-  const fileStream = fs.createReadStream(filePath);
-  const rl = readline.createInterface({
-    input: fileStream,
-    crlfDelay: Infinity,
-  });
+  const fullName = `${firstName}`.trim() + (lastName ? ` ${lastName}` : '');
+  return {
+    name: fullName,
+    age,
+    address: Object.keys(addressObject).length ? addressObject : null,
+    additional_info: Object.keys(additionalInfo).length ? additionalInfo : null
+  };
+}
 
-  let headers = [];
-  let isFirstLine = true;
-  let batch = [];
-  const batchSize = 1000;
-  let totalRecordsProcessed = 0;
+/**
+ * Batch insert rows (array of objects with name, age, address, additional_info)
+ */
+async function batchInsertUsers(rows) {
+  if (!rows.length) return 0;
+  const columns = ['"name"', 'age', 'address', 'additional_info'];
+  // build parameterized multi-row query
+  const valuesClause = [];
+  const params = [];
+  let paramIndex = 1;
+  for (const r of rows) {
+    valuesClause.push(`($${paramIndex++}, $${paramIndex++}, $${paramIndex++}::jsonb, $${paramIndex++}::jsonb)`);
+    params.push(r.name);
+    params.push(r.age);
+    params.push(r.address ? JSON.stringify(r.address) : null);
+    params.push(r.additional_info ? JSON.stringify(r.additional_info) : null);
+  }
 
-  console.log('Starting CSV processing...');
+  const sql = `INSERT INTO public.users (${columns.join(',')}) VALUES ${valuesClause.join(',')};`;
 
-  const client = await db.connect();
+  const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
-    for await (const line of rl) {
-      if (isFirstLine) {
-        headers = line.split(',');
-        isFirstLine = false;
-        continue;
-      }
-
-      const values = line.split(',');
-      if (values.length <= 1) continue;
-
-      const jsonRow = {};
-      headers.forEach((header, index) => {
-        if (values[index]) {
-          setNestedProperty(jsonRow, header, values[index].trim());
-        }
-      });
-
-      const dbRow = transformRowForDB(jsonRow);
-      batch.push(dbRow);
-      totalRecordsProcessed++;
-
-      if (batch.length >= batchSize) {
-        await insertBatch(client, batch);
-        console.log(`Processed and inserted ${totalRecordsProcessed} records...`);
-        batch = [];
-      }
-    }
-
-    if (batch.length > 0) {
-      await insertBatch(client, batch);
-    }
-
+    await client.query(sql, params);
     await client.query('COMMIT');
-
-    console.log(`\nSuccessfully processed and uploaded ${totalRecordsProcessed} records.`);
-
-    await generateAgeReport();
-
-  } catch (error) {
+    return rows.length;
+  } catch (err) {
     await client.query('ROLLBACK');
-    console.error('Error during CSV processing:', error);
-    throw new Error('Failed to process CSV file.');
+    throw err;
   } finally {
     client.release();
-    console.log('Database client released.');
   }
 }
 
 /**
- * Inserts a batch of records using an efficient multi-row query.
- * @param {object} client - The Postgres client.
- * @param {Array<object>} batch - An array of row objects to insert.
+ * Compute age distribution for all users in DB and print to console.
+ * Age groups: <20, 20-40, 40-60, >60
  */
-async function insertBatch(client, batch) {
-  const names = batch.map(row => row.name);
-  const ages = batch.map(row => row.age);
-  const addresses = batch.map(row => JSON.stringify(row.address));
-  const additionalInfos = batch.map(row => JSON.stringify(row.additionalInfo));
+async function printAgeDistribution() {
+  const res = await pool.query('SELECT age FROM public.users WHERE age IS NOT NULL;');
+  const ages = res.rows.map(r => r.age).filter(a => typeof a === 'number' && !Number.isNaN(a));
+  const total = ages.length || 1; // avoid div by zero
 
-  const query = `
-    INSERT INTO users (name, age, address, additional_info)
-    SELECT * FROM UNNEST(
-      $1::varchar[],
-      $2::int[],
-      $3::jsonb[],
-      $4::jsonb[]
-    )
-  `;
+  const groups = { under20: 0, from20to40: 0, from40to60: 0, over60: 0 };
+  for (const a of ages) {
+    if (a < 20) groups.under20++;
+    else if (a >= 20 && a <= 40) groups.from20to40++;
+    else if (a > 40 && a <= 60) groups.from40to60++;
+    else groups.over60++;
+  }
 
-  await client.query(query, [names, ages, addresses, additionalInfos]);
+  console.log('\nAge-Group % Distribution\n');
+  console.log(`< 20        : ${((groups.under20 / total) * 100).toFixed(2)}%`);
+  console.log(`20 to 40    : ${((groups.from20to40 / total) * 100).toFixed(2)}%`);
+  console.log(`40 to 60    : ${((groups.from40to60 / total) * 100).toFixed(2)}%`);
+  console.log(`> 60        : ${((groups.over60 / total) * 100).toFixed(2)}%\n`);
 }
 
-module.exports = {
-  processCSVAndUpload,
-};
+/**
+ * Main entry: process CSV file at path (streamed), batch-insert, then print report.
+ * returns number of rows inserted.
+ */
+async function processCsvFile(filePath, batchSize = DEFAULT_BATCH_SIZE) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`CSV file not found at path: ${filePath}`);
+  }
+
+  const readStream = fs.createReadStream(filePath, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: readStream, crlfDelay: Infinity });
+
+  let headerKeys = null;
+  const batchRows = [];
+  let insertedCount = 0;
+  let leftoverLine = ''; // used when a CSV record has newlines inside quotes
+
+  for await (const rawLine of rl) {
+    // We must handle lines that are possibly part of a quoted field containing newlines.
+    let line = rawLine;
+    if (leftoverLine) {
+      line = leftoverLine + '\n' + rawLine;
+      leftoverLine = '';
+    }
+
+    // Quick check: ensure quotes are balanced in this candidate line. If not balanced -> keep accumulating
+    const quoteCount = (line.match(/"/g) || []).length;
+    if (quoteCount % 2 !== 0) {
+      // open quote without closing - accumulate and continue
+      leftoverLine = line;
+      continue;
+    }
+
+    // if header not read yet, parse header
+    if (!headerKeys) {
+      headerKeys = parseCsvLine(line);
+      continue;
+    }
+
+    // parse data line
+    const fields = parseCsvLine(line);
+    // If number of fields mismatch header length, try to accumulate as well (defensive)
+    if (fields.length !== headerKeys.length) {
+      // maybe newlines inside quotes led to splitting incorrectly; try to accumulate
+      leftoverLine = line;
+      continue;
+    }
+
+    // build flatRecord
+    const flatRecord = {};
+    for (let i = 0; i < headerKeys.length; i++) {
+      flatRecord[headerKeys[i]] = fields[i];
+    }
+
+    const dbRow = mapRecordToDbRow(flatRecord);
+    batchRows.push(dbRow);
+
+    if (batchRows.length >= batchSize) {
+      const inserted = await batchInsertUsers(batchRows.splice(0));
+      insertedCount += inserted;
+      // continue loop
+    }
+  }
+
+  // flush remaining
+  if (batchRows.length) {
+    const inserted = await batchInsertUsers(batchRows.splice(0));
+    insertedCount += inserted;
+  }
+
+  // print the age distribution across *all* users in DB
+  await printAgeDistribution();
+
+  return insertedCount;
+}
+
+module.exports = { processCsvFile, parseCsvLine, mapRecordToDbRow };
