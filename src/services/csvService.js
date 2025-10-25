@@ -112,8 +112,7 @@ async function processCSVAndUpload() {
 
   console.log('Starting CSV processing...');
 
-  const client = await db.query('SELECT 1');
-
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
 
@@ -159,6 +158,9 @@ async function processCSVAndUpload() {
     await client.query('ROLLBACK');
     console.error('Error during CSV processing:', error);
     throw new Error('Failed to process CSV file.');
+  } finally {
+    client.release();
+    console.log('Database client released.');
   }
 }
 
