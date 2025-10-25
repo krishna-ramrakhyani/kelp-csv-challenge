@@ -208,6 +208,9 @@ async function processCsvFile(filePath, batchSize = DEFAULT_BATCH_SIZE) {
     }
 
     const dbRow = mapRecordToDbRow(flatRecord);
+    if (insertedCount < 3) {
+      console.log('Converted JSON:', JSON.stringify(dbRow, null, 2));
+    }
     batchRows.push(dbRow);
 
     if (batchRows.length >= batchSize) {
